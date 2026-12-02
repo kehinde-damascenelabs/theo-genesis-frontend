@@ -9,6 +9,10 @@ import { tabClasses } from '@mui/material/Tab';
 import UnfoldMoreRoundedIcon from '@mui/icons-material/UnfoldMoreRounded';
 import { gray, brand } from '../themePrimitives';
 
+const SelectIcon = React.forwardRef(function SelectIcon(props, ref) {
+  return <UnfoldMoreRoundedIcon fontSize="small" {...props} ref={ref} />;
+});
+
 /* eslint-disable import/prefer-default-export */
 export const navigationCustomizations = {
   MuiMenuItem: {
@@ -58,9 +62,7 @@ export const navigationCustomizations = {
   },
   MuiSelect: {
     defaultProps: {
-      IconComponent: React.forwardRef((props, ref) => (
-        <UnfoldMoreRoundedIcon fontSize="small" {...props} ref={ref} />
-      )),
+      IconComponent: SelectIcon,
     },
     styleOverrides: {
       root: ({ theme }) => ({
