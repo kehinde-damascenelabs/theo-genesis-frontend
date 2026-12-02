@@ -46,6 +46,9 @@ describe('useMicrophone hook', () => {
 
   // Mock connection object
   const mockConnection = {
+    // The connection owns the single microphone stream; the hook reuses it.
+    stream: mockMediaStream,
+    dispose: jest.fn(),
     pc: {
       ontrack: null,
       close: jest.fn(),
@@ -164,8 +167,8 @@ describe('useMicrophone hook', () => {
     // Verify audio context was initialized
     expect(global.AudioContext).toHaveBeenCalled();
     
-    // Verify microphone access was requested
-    expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledWith({ audio: true });
+    // The hook must NOT open a second microphone capture of its own
+    expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
     
     // Verify WebRTC connection was started
     expect(startConnection).toHaveBeenCalled();
@@ -182,8 +185,8 @@ describe('useMicrophone hook', () => {
   });
 
   test('startMicrophone handles errors gracefully', async () => {
-    // Simulate getUserMedia failure
-    navigator.mediaDevices.getUserMedia.mockRejectedValueOnce(new Error('Permission denied'));
+    // Simulate a failure while connecting (mic denied, backend down, OpenAI refused...)
+    startConnection.mockRejectedValueOnce(new Error('Microphone access was blocked.'));
     
     const { result } = renderHook(() => useMicrophone());
     
@@ -195,12 +198,10 @@ describe('useMicrophone hook', () => {
       await result.current.startMicrophone();
     });
     
-    // Should attempt to get user media
-    expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledWith({ audio: true });
-    
-    // Should update state to indicate error
+    // Should update state to indicate error, and expose the reason for the UI
     expect(result.current.isMicOn).toBe(false);
     expect(result.current.isConnecting).toBe(false);
+    expect(result.current.connectionError).toBe('Microphone access was blocked.');
     
     // Should log the error
     expect(console.error).toHaveBeenCalled();
@@ -388,4 +389,62 @@ describe('useMicrophone hook', () => {
       onAISpeakingStateChange: expect.any(Function)
     }));
   });
-}); 
+
+  test('ignores a second start while connecting or connected (no duplicate sessions)', async () => {
+    const { result } = renderHook(() => useMicrophone());
+
+    await act(async () => {
+      // Two rapid clicks in the same tick
+      await Promise.all([result.current.startMicrophone(), result.current.startMicrophone()]);
+    });
+    expect(startConnection).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await result.current.startMicrophone(); // already connected
+    });
+    expect(startConnection).toHaveBeenCalledTimes(1);
+  });
+
+  test('hangs up and explains when the connection reports an idle timeout', async () => {
+    const onSessionEnd = jest.fn();
+    const { result } = renderHook(() => useMicrophone({ onSessionEnd }));
+    await act(async () => {
+      await result.current.startMicrophone();
+    });
+    const { onSessionTimeout } = startConnection.mock.calls[0][0];
+
+    act(() => onSessionTimeout('idle'));
+
+    expect(stopConnection).toHaveBeenCalledWith(mockConnection);
+    expect(onSessionEnd).toHaveBeenCalled();
+    expect(result.current.isMicOn).toBe(false);
+    expect(result.current.connectionError).toMatch(/silence/);
+  });
+
+  test('stops the session and shows the reason when the connection fails mid-call', async () => {
+    const { result } = renderHook(() => useMicrophone());
+    await act(async () => {
+      await result.current.startMicrophone();
+    });
+    const { onConnectionFailed } = startConnection.mock.calls[0][0];
+
+    act(() => onConnectionFailed('The connection to the AI was lost. Please reconnect.'));
+
+    expect(result.current.isMicOn).toBe(false);
+    expect(result.current.connectionError).toBe('The connection to the AI was lost. Please reconnect.');
+    expect(mockMediaStream.getTracks).toHaveBeenCalled(); // mic released
+  });
+
+  test('can start a fresh session after stopping one', async () => {
+    const { result } = renderHook(() => useMicrophone());
+    await act(async () => {
+      await result.current.startMicrophone();
+    });
+    act(() => result.current.stopMicrophone());
+    await act(async () => {
+      await result.current.startMicrophone();
+    });
+    expect(startConnection).toHaveBeenCalledTimes(2);
+    expect(result.current.isMicOn).toBe(true);
+  });
+});

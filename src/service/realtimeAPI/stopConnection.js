@@ -1,7 +1,16 @@
 // Keep track of saved sessions to prevent duplicate saves
 const savedSessionIds = new Set();
 
-export function stopConnection({ pc, dc, audioEl, conversationData }) {
+export function stopConnection({ pc, dc, audioEl, stream, dispose, conversationData }) {
+    // Stop idle/max-duration timers and make the event handler ignore late events.
+    if (typeof dispose === 'function') {
+        try {
+            dispose();
+        } catch (error) {
+            console.error('Error disposing connection timers:', error);
+        }
+    }
+
     // -------------------------------
     // Clean up the Data Channel (dc)
     // -------------------------------
@@ -67,6 +76,11 @@ export function stopConnection({ pc, dc, audioEl, conversationData }) {
                     }
                 }
             });
+
+            // Release the microphone itself (the track the browser is capturing).
+            if (stream && typeof stream.getTracks === 'function') {
+                stream.getTracks().forEach(track => track.stop());
+            }
 
             // Remove event listeners to avoid memory leaks.
             pc.ontrack = null;
