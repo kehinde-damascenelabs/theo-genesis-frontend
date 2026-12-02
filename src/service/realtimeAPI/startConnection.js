@@ -1,386 +1,306 @@
 import fns from '../function_calling';
 import { agentPrompt } from '../../utils/helper_func';
-import { addFunctionCallToSession, addAIAudioToSession } from '../../utils/transcriptService';
+import { addFunctionCallToSession } from '../../utils/transcriptService';
 import { API_BASE_URL } from '../../utils/apiConfig';
+import { realtimeTools } from './realtimeTools';
 
-// Export an asynchronous function that sets up a WebRTC connection and initializes an AI session.
+// OpenAI Realtime GA endpoint for WebRTC. The model is NOT named here: it is
+// bound to the ephemeral key by the backend (see backend/config/realtime.js),
+// so upgrading the model never requires a frontend change.
+export const REALTIME_CALLS_URL = 'https://api.openai.com/v1/realtime/calls';
+
+// If the network drops, WebRTC reports "disconnected" first and may recover.
+const DISCONNECT_GRACE_MS = 8000;
+const IDLE_CHECK_INTERVAL_MS = 5000;
+
+const call = (fn, ...args) => {
+  if (typeof fn === 'function') fn(...args);
+};
+
+/** Turn a getUserMedia failure into something a person can act on. */
+function describeMicError(error) {
+  switch (error?.name) {
+    case 'NotAllowedError':
+    case 'SecurityError':
+      return 'Microphone access was blocked. Allow the microphone for this site in your browser settings, then try again.';
+    case 'NotFoundError':
+    case 'OverconstrainedError':
+      return 'No microphone was found. Plug one in or choose an input device, then try again.';
+    case 'NotReadableError':
+      return 'The microphone is in use by another application. Close it and try again.';
+    default:
+      return `Could not start the microphone: ${error?.message || 'unknown error'}`;
+  }
+}
+
+/** Ask the backend for a short-lived OpenAI key (never the permanent one). */
+async function fetchEphemeralKey() {
+  let response;
+  try {
+    response = await fetch(`${API_BASE_URL}/getEKey`);
+  } catch (error) {
+    throw new Error(
+      `Could not reach the voice server at ${API_BASE_URL}. Is the backend running? (${error.message})`
+    );
+  }
+  const json = await response.json().catch(() => ({}));
+  if (!response.ok || !json.ephemeralKey) {
+    throw new Error(
+      json.error || `The voice server could not start a session (HTTP ${response.status}).`
+    );
+  }
+  return json;
+}
+
+/** Report token usage so cost can be monitored. Best effort; never blocks audio. */
+function reportUsage(usage, model) {
+  fetch(`${API_BASE_URL}/realtime/usage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ usage, model }),
+  }).catch(() => {});
+}
+
+// Sets up a WebRTC connection to OpenAI Realtime and returns handles for it.
+// Resolves only once the SDP handshake succeeded; on any failure everything it
+// opened (microphone, peer connection) is released before the error is thrown.
 export async function startConnection(callbacks = {}) {
-    // Create an array to track function calls
-    const functionCalls = [];
+  const functionCalls = [];
+  let stream = null;
+  let pc = null;
+  let closed = false;
+  let idleTimer = null;
+  let maxTimer = null;
+  let disconnectTimer = null;
 
-    // Fetch an ephemeral key from the backend service to authenticate the AI session.
-    const response = await fetch(`${API_BASE_URL}/getEKey`);
-    const json = await response.json();
-    // Extract the ephemeral key from the JSON response.
-    const EPHEMERAL_KEY = json.ephemeralKey;
+  const dispose = () => {
+    closed = true;
+    clearInterval(idleTimer);
+    clearTimeout(maxTimer);
+    clearTimeout(disconnectTimer);
+  };
 
-    // Create a new WebRTC Peer Connection.
-    const pc = new RTCPeerConnection();
-    // Log the connection state whenever it changes (e.g., "connecting", "connected", "disconnected").
-    pc.onconnectionstatechange = () => console.log("Connection state:", pc.connectionState);
+  const fail = (message) => {
+    if (closed) return;
+    console.error('Voice connection error:', message);
+    call(callbacks.onConnectionFailed, message);
+  };
 
-    // Request access to the user's microphone.
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    // Add the first audio track from the microphone stream to the peer connection.
-    pc.addTrack(stream.getTracks()[0]);
+  try {
+    // 1. Microphone first. The browser permission prompt can take a while and
+    //    the ephemeral key is only valid for about a minute after it is minted.
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (error) {
+      throw new Error(describeMicError(error));
+    }
 
-    // Create an audio element to play incoming audio from the AI.
-    const audioEl = document.createElement("audio");
-    // Automatically start playing the audio when it's available.
+    // 2. Short-lived key + the idle/max-duration limits chosen by the backend.
+    const keyInfo = await fetchEphemeralKey();
+    const EPHEMERAL_KEY = keyInfo.ephemeralKey;
+
+    // 3. Peer connection, outgoing mic track, incoming AI audio, event channel.
+    pc = new RTCPeerConnection();
+    pc.addTrack(stream.getAudioTracks()[0], stream);
+
+    const audioEl = document.createElement('audio');
     audioEl.autoplay = true;
-    // When a new track is received (from the remote peer), set it as the source for the audio element.
     pc.ontrack = (e) => (audioEl.srcObject = e.streams[0]);
 
-    // Set up a data channel for receiving AI event messages.
-    const dc = pc.createDataChannel("oai-events");
-    // Listen for messages on the data channel.
-    dc.addEventListener("message", (e) => {
-        // Parse the incoming JSON message.
-        const event = JSON.parse(e.data);
-        // Log the received AI event.
-        console.log("AI Event:", event);
-        if (event.type === "error") {
-            console.log("Error event received :", event.error.message);
-        }
-        
-        // Check if the event contains a failed status
-        if (event.type === "response.done" && event.response?.status === "failed") {
-            // Get the error message if available
-            const errorMessage = event.response?.status_details?.error?.message || "Connection failed";
-            console.error("AI Connection Error:", errorMessage);
-            
-            // Close the connection
-            pc.close();
-            return { error: errorMessage };
-        }
-
-        // Handle transcript events
-        if (event.type === "response.audio_transcript.done" && event.transcript) {
-            // Handle AI transcript completion
-            console.log("AI transcript received:", event.transcript);
-            if (callbacks.onAITranscript && typeof callbacks.onAITranscript === 'function') {
-                callbacks.onAITranscript(event.transcript);
-            }
-        } else if (event.type === "conversation.item.input_audio_transcription.completed" && event.transcript) {
-            // Handle user transcript completion
-            console.log("User transcript received:", event.transcript);
-            if (callbacks.onUserTranscript && typeof callbacks.onUserTranscript === 'function') {
-                callbacks.onUserTranscript(event.transcript);
-            }
-        }
-
-        // Notify about AI speaking status
-        if (event.type === "response.audio.generation.started") {
-            if (callbacks.onAISpeakingStateChange && typeof callbacks.onAISpeakingStateChange === 'function') {
-                callbacks.onAISpeakingStateChange(true);
-            }
-        } else if (event.type === "response.audio.generation.done") {
-            if (callbacks.onAISpeakingStateChange && typeof callbacks.onAISpeakingStateChange === 'function') {
-                callbacks.onAISpeakingStateChange(false);
-            }
-        }
-        
-        // Capture AI audio chunks
-        if (event.type === "response.audio.delta" && event.audio) {
-            try {
-                // Convert binary audio data to base64
-                const audioData = btoa(String.fromCharCode(...new Uint8Array(event.audio)));
-                
-                // Save to transcript service
-                addAIAudioToSession({
-                    timestamp: new Date().toISOString(),
-                    audioData: audioData
-                });
-                
-                // Callback for audio chunk if needed
-                if (callbacks.onAIAudioChunk && typeof callbacks.onAIAudioChunk === 'function') {
-                    callbacks.onAIAudioChunk(audioData);
-                }
-            } catch (error) {
-                console.error("Error processing AI audio chunk:", error);
-            }
-        }
-    });
-
-    // Begin the WebRTC session by creating an SDP offer.
-    const offer = await pc.createOffer();
-    // Set the local description of the peer connection using the created offer.
-    await pc.setLocalDescription(offer);
-    
-    // Send the SDP offer to the OpenAI realtime API to start the session.
-    const sdpResponse = await fetch(`https://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview`, {
-        method: "POST",
-        // The body contains the SDP offer from the WebRTC connection.
-        body: offer.sdp,
-        headers: { 
-            // Authorize the request using the ephemeral key.
-            Authorization: `Bearer ${EPHEMERAL_KEY}`,
-            // Specify the content type as SDP.
-            "Content-Type": "application/sdp" 
-        },
-    }).catch(error => {
-        console.error("API connection error:", error.message);
-        if (callbacks.onConnectionFailed && typeof callbacks.onConnectionFailed === 'function') {
-            callbacks.onConnectionFailed(`API error: ${error.message}`);
-        }
-        throw error;
-    });
-
-    // Construct an SDP answer using the response from the API.
-    const answer = { type: "answer", sdp: await sdpResponse.text() };
-    // Set the remote description of the peer connection with the received SDP answer.
-    await pc.setRemoteDescription(answer).catch(error => {
-        console.error("Error setting remote description:", error.message);
-        if (callbacks.onConnectionFailed && typeof callbacks.onConnectionFailed === 'function') {
-            callbacks.onConnectionFailed(`SDP error: ${error.message}`);
-        }
-        throw error;
-    });
-
-    // Prepare the initial AI response message with the necessary instructions.
-    // const responseCreate = {
-    //     type: "response.create",
-    //     response: { 
-    //         // Indicate that the AI should handle both text and audio modalities.
-    //         modalities: ["text", "audio"],
-    //     },
-    // };
-    // Once the data channel is open, send the initial response to the AI.
-    // dc.addEventListener("open", () => dc.send(JSON.stringify(responseCreate)));
-
-    const responseCreate = {
-        type: "response.create",
+    pc.onconnectionstatechange = () => {
+      console.log('Connection state:', pc.connectionState);
+      clearTimeout(disconnectTimer);
+      if (pc.connectionState === 'failed') {
+        fail('The connection to the AI was lost. Please reconnect.');
+      } else if (pc.connectionState === 'disconnected') {
+        disconnectTimer = setTimeout(
+          () => fail('The connection to the AI was interrupted. Please reconnect.'),
+          DISCONNECT_GRACE_MS
+        );
+      }
     };
 
-    const sessionUpdate = {
-      type: "session.update",
-      session: {
-        modalities: ["text", "audio"],
-        // Enable transcription using Whisper
-        input_audio_transcription: { model: "whisper-1" },
-        // Configure voice activity detection
-        turn_detection: {
-          type: "server_vad",
-          threshold: 0.75,
-          prefix_padding_ms: 300,
-          silence_duration_ms: 1000,
-          create_response: true,
-        },
-        temperature: 0.6,
-        instructions: agentPrompt,
-        max_response_output_tokens: 4096,
-        tools: [
-          {
-            type: "function",
-            name: "fetchWeatherForecast",
-            description:
-              "Gets current weather conditions using the restaurant ZIP code. Use `condition.text` for the weather, `temp_f` for °F, and `daily_chance_of_rain` to warn of rain.",
-            parameters: {
-              type: "object",
-              properties: {
-                zipCode: {
-                  type: "string",
-                  description: "The restaurant ZIP code",
-                },
-              },
-              required: ["zipCode"],
-            },
-          },
-          {
-            type: "function",
-            name: "createReservationEvent",
-            description:
-              "Creates a new restaurant reservation. Schedules the event in the user's Google Calendar and returns the created event details.",
-            parameters: {
-              type: "object",
-              properties: {
-                name: {
-                  type: "string",
-                  description: "Name of the person making the reservation",
-                },
-                date: {
-                  type: "string",
-                  description: "Date of the reservation in YYYY-MM-DD format",
-                },
-                time: {
-                  type: "string",
-                  description:
-                    "Time of the reservation in HH:MM format (24-hour)",
-                },
-                partySize: {
-                  type: "integer",
-                  description: "Number of people in the reservation",
-                },
-                email: {
-                  type: "string",
-                  description: "Contact email for the reservation",
-                },
-                restaurantName: {
-                  type: "string",
-                  description: "Name of the restaurant for the reservation",
-                },
-                restaurantAddress: {
-                  type: "string",
-                  description: "Address of the restaurant",
-                },
-              },
-              required: [
-                "date",
-                "name",
-                "time",
-                "partySize",
-                "email",
-                "restaurantName",
-                "restaurantAddress",
-              ],
-            },
-          },
-          {
-            type: "function",
-            name: "updateReservationEvent",
-            description:
-              "Updates an existing restaurant reservation. Only specified fields will be updated.",
-            parameters: {
-              type: "object",
-              properties: {
-                name: {
-                  type: "string",
-                  description:
-                    "The name of the person who made the reservation (used to identify the reservation)",
-                },
-                date: {
-                  type: "string",
-                  description: "Date of the reservation in YYYY-MM-DD format",
-                },
-                time: {
-                  type: "string",
-                  description:
-                    "Time of the reservation in HH:MM format (24-hour)",
-                },
-                partySize: {
-                  type: "integer",
-                  description: "Number of people in the reservation",
-                },
-                email: {
-                  type: "string",
-                  description: "Contact email for the reservation",
-                },
-                restaurantName: {
-                  type: "string",
-                  description: "Name of the restaurant for the reservation",
-                },
-                restaurantAddress: {
-                  type: "string",
-                  description: "Address of the restaurant",
-                },
-                newName: {
-                  type: "string",
-                  description:
-                    "New name for the person making the reservation (if changing the name)",
-                },
-              },
-              required: ["name"],
-            },
-          },
-          {
-            type: "function",
-            name: "deleteReservationEvent",
-            description: "Deletes an existing restaurant reservation.",
-            parameters: {
-              type: "object",
-              properties: {
-                name: {
-                  type: "string",
-                  description:
-                    "The name of the person who made the reservation to delete",
-                },
-              },
-              required: ["name"],
-            },
-          },
-          {
-            type: "function",
-            name: "switchTab",
-            description: "Switches the display to a different information tab",
-            parameters: {
-              type: "object",
-              properties: {
-                tabName: {
-                  type: "string",
-                  enum: ["Transcript", "Restaurant Info", "Menu", "Calendar"],
-                  description: "The name of the tab to switch to",
-                },
-              },
-              required: ["tabName"],
-            },
-          },
-        ],
-        tool_choice: "auto",
-      },
-    };
+    const dc = pc.createDataChannel('oai-events');
 
-    // Once the data channel is open, send the initial response to the AI.
-    dc.addEventListener("open", () => {
-      console.log('Data channel opened, sending initial message');
-        dc.send(JSON.stringify(sessionUpdate));
-        dc.send(JSON.stringify(responseCreate));
+    // Idle / maximum-duration guards so a forgotten tab cannot keep billing.
+    let lastActivity = Date.now();
+    const touch = () => (lastActivity = Date.now());
+    if (keyInfo.idleTimeoutMs > 0) {
+      idleTimer = setInterval(() => {
+        if (Date.now() - lastActivity > keyInfo.idleTimeoutMs) {
+          call(callbacks.onSessionTimeout, 'idle');
+        }
+      }, IDLE_CHECK_INTERVAL_MS);
+    }
+    if (keyInfo.maxSessionMs > 0) {
+      maxTimer = setTimeout(() => call(callbacks.onSessionTimeout, 'max'), keyInfo.maxSessionMs);
+    }
+
+    dc.addEventListener('message', async (e) => {
+      if (closed) return;
+      let event;
+      try {
+        event = JSON.parse(e.data);
+      } catch {
+        return;
+      }
+      if (event.type !== 'response.output_audio.delta') {
+        console.log('AI Event:', event.type);
+      }
+
+      switch (event.type) {
+        case 'error':
+          console.error('Realtime error event:', event.error?.message, event.error);
+          call(callbacks.onError, event.error?.message || 'Unknown realtime error');
+          break;
+
+        case 'response.done': {
+          touch();
+          if (event.response?.status === 'failed') {
+            const errorMessage =
+              event.response?.status_details?.error?.message || 'The AI response failed.';
+            fail(errorMessage);
+          }
+          if (event.response?.usage) {
+            reportUsage(event.response.usage, keyInfo.model);
+            call(callbacks.onUsage, event.response.usage);
+          }
+          break;
+        }
+
+        case 'input_audio_buffer.speech_started':
+        case 'response.created':
+          touch();
+          break;
+
+        case 'response.output_audio_transcript.done':
+          if (event.transcript) call(callbacks.onAITranscript, event.transcript);
+          break;
+
+        case 'conversation.item.input_audio_transcription.completed':
+          if (event.transcript) call(callbacks.onUserTranscript, event.transcript);
+          break;
+
+        // WebRTC-only events that mark when the AI starts/stops being heard.
+        // "cleared" fires when the user interrupts and unplayed audio is dropped.
+        case 'output_audio_buffer.started':
+          touch();
+          call(callbacks.onAISpeakingStateChange, true);
+          break;
+        case 'output_audio_buffer.stopped':
+        case 'output_audio_buffer.cleared':
+          call(callbacks.onAISpeakingStateChange, false);
+          break;
+
+        case 'response.function_call_arguments.done': {
+          const fn = fns[event.name];
+          if (fn === undefined) break;
+          touch();
+          console.log(`Calling local function ${event.name}`);
+          const args = JSON.parse(event.arguments);
+
+          const functionCall = {
+            timestamp: new Date().toISOString(),
+            functionName: event.name,
+            arguments: args,
+            callId: event.call_id,
+          };
+          functionCalls.push(functionCall);
+          addFunctionCallToSession(functionCall);
+          call(callbacks.onFunctionCall, functionCalls);
+
+          const result = await fn(args);
+          if (closed || dc.readyState !== 'open') break;
+          console.log('Function call result received');
+          // Give OpenAI the tool output, then let the assistant answer with it.
+          dc.send(
+            JSON.stringify({
+              type: 'conversation.item.create',
+              item: {
+                type: 'function_call_output',
+                call_id: event.call_id,
+                output: JSON.stringify(result),
+              },
+            })
+          );
+          dc.send(JSON.stringify({ type: 'response.create' }));
+          break;
+        }
+
+        default:
+          break;
+      }
     });
 
-    // Add error handling for data channel
     dc.addEventListener('error', (error) => {
-        console.error('Data channel error:', error);
-        if (callbacks.onConnectionFailed && typeof callbacks.onConnectionFailed === 'function') {
-            callbacks.onConnectionFailed(`Data channel error: ${error.message || 'Unknown error'}`);
-        }
+      fail(`Data channel error: ${error?.message || 'unknown error'}`);
     });
 
-    dc.addEventListener('message', async (ev) => {
-        // console.log('Data channel message received:', ev.data);
-        const msg = JSON.parse(ev.data);
-        // Handle function calls
-        if (msg.type === 'response.function_call_arguments.done') {
-            const fn = fns[msg.name];
-            if (fn !== undefined) {
-                console.log(`Calling local function ${msg.name} with ${msg.arguments}`);
-                const args = JSON.parse(msg.arguments);
-                
-                // Create a more detailed function call record
-                const functionCall = {
-                    timestamp: new Date().toISOString(),
-                    functionName: msg.name,
-                    arguments: args,
-                    callId: msg.call_id
-                };
-                
-                // Add to the function calls array
-                functionCalls.push(functionCall);
-                
-                // Add to session storage for transcript saving
-                addFunctionCallToSession(functionCall);
-                
-                // Notify via callback if provided
-                if (callbacks.onFunctionCall && typeof callbacks.onFunctionCall === 'function') {
-                    callbacks.onFunctionCall(functionCalls);
-                }
-                
-                const result = await fn(args);
-                console.log('Function call result:', result);
-                // Let OpenAI know that the function has been called and share it's output
-                const event = {
-                    type: 'conversation.item.create',
-                    item: {
-                        type: 'function_call_output',
-                        call_id: msg.call_id, // call_id from the function_call message
-                        output: JSON.stringify(result), // result of the function
-                    },
-                };
-                dc.send(JSON.stringify(event));
-                // Have assistant respond after getting the results
-                dc.send(JSON.stringify({type:"response.create"}));
-            }
-        }
+    // When the channel opens, configure the session once and let the agent
+    //    greet first. Model, voice, VAD and transcription come from the backend.
+    dc.addEventListener('open', () => {
+      console.log('Data channel opened, configuring session');
+      dc.send(
+        JSON.stringify({
+          type: 'session.update',
+          session: {
+            type: 'realtime',
+            output_modalities: ['audio'],
+            instructions: agentPrompt,
+            max_output_tokens: 4096,
+            tools: realtimeTools,
+            tool_choice: 'auto',
+          },
+        })
+      );
+      dc.send(JSON.stringify({ type: 'response.create' }));
     });
 
-    // Return the peer connection, data channel, and audio element so they can be used elsewhere.
-    return { pc, dc, audioEl, functionCalls };
+    // 4. SDP handshake with OpenAI (GA: POST /v1/realtime/calls).
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    let sdpResponse;
+    try {
+      sdpResponse = await fetch(REALTIME_CALLS_URL, {
+        method: 'POST',
+        body: offer.sdp,
+        headers: {
+          Authorization: `Bearer ${EPHEMERAL_KEY}`,
+          'Content-Type': 'application/sdp',
+        },
+      });
+    } catch (error) {
+      throw new Error(`Could not reach OpenAI: ${error.message}`);
+    }
+    const answerSdp = await sdpResponse.text();
+    if (!sdpResponse.ok) {
+      let detail = answerSdp;
+      try {
+        detail = JSON.parse(answerSdp)?.error?.message || answerSdp;
+      } catch {
+        /* body was not JSON */
+      }
+      throw new Error(`OpenAI refused the voice connection (${sdpResponse.status}): ${detail}`);
+    }
+
+    try {
+      await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+    } catch (error) {
+      throw new Error(`Could not complete the voice handshake: ${error.message}`);
+    }
+
+    return { pc, dc, audioEl, stream, functionCalls, dispose, model: keyInfo.model };
+  } catch (error) {
+    // Release everything this attempt opened so a retry starts clean.
+    dispose();
+    try {
+      pc?.close();
+    } catch {
+      /* already closed */
+    }
+    stream?.getTracks().forEach((t) => t.stop());
+    call(callbacks.onConnectionFailed, error.message);
+    throw error;
+  }
 }

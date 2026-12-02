@@ -129,11 +129,13 @@ is broken upstream.
 
 Ordered by what blocks a working demo.
 
-1. **The voice agent cannot start at all.** `backend/controllers/openaiController.js`
-   posts to `https://api.openai.com/v1/realtime/sessions`, which OpenAI retired — it
-   now returns `404 Invalid URL`. The model `gpt-4o-realtime-preview-2024-12-17` is
-   retired too. The current endpoint is `POST /v1/realtime/client_secrets`. Everything
-   downstream (`/getEKey`, the frontend's WebRTC setup) fails because of this.
+1. **FIXED 2026-12-01 — the voice agent could not start at all.** `backend/controllers/openaiController.js`
+   posted to `https://api.openai.com/v1/realtime/sessions`, which OpenAI retired (it
+   returned `404 Invalid URL`), and the model `gpt-4o-realtime-preview-2024-12-17` was
+   retired too. The backend now mints keys with `POST /v1/realtime/client_secrets` for
+   `gpt-realtime-2.1-mini`, and the frontend uses the GA WebRTC endpoint and event names.
+   Verified end to end in a real browser: see "End-to-end voice test" in `README.md`
+   (`npm run test:e2e`). Items 2 onward below are unchanged and still open unless noted.
 2. **The frontend cannot talk to a local backend.** Every call site hardcodes the
    Railway URL with the localhost line commented out just above it
    (`src/service/realtimeAPI/startConnection.js`, `src/service/function_calling.js`,

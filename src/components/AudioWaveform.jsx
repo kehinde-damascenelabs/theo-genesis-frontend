@@ -46,6 +46,7 @@ const AudioWaveform = ({
     isMicOn, 
     isConnecting, 
     isAISpeaking: aiSpeakingState,
+    connectionError,
     startMicrophone, 
     stopMicrophone, 
     barsRef 
@@ -187,6 +188,24 @@ const AudioWaveform = ({
           </div>
         </Box>
       </Tooltip>
+
+      {connectionError && (
+        <Typography
+          role="alert"
+          data-testid="voice-error"
+          variant="body2"
+          sx={{
+            color: 'error.main',
+            textAlign: 'center',
+            position: 'absolute',
+            top: '16.5rem',
+            width: '100%',
+            '@media (max-width: 900px)': { position: 'relative', top: 'auto', marginTop: '0.75rem' },
+          }}
+        >
+          {connectionError}
+        </Typography>
+      )}
     </div>
   );
 };

@@ -8,6 +8,11 @@ export const useMicrophone = ({ onUserTranscript, onAITranscript, onSessionEnd }
   const [isMicOn, setIsMicOn] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
   const [isAISpeaking, setIsAISpeaking] = useState(false);
+  const [connectionError, setConnectionError] = useState(null);
+  // Synchronous guard: state updates are async, so a fast double-click could
+  // otherwise open two billable sessions.
+  const startingRef = useRef(false);
+  const stopRef = useRef(() => {});
   const connectionRef = useRef(null);
   const barsRef = useRef([]);
   const audioContextRef = useRef(null);
@@ -38,11 +43,18 @@ export const useMicrophone = ({ onUserTranscript, onAITranscript, onSessionEnd }
   }, []);
 
   const startMicrophone = async () => {
+    // One live session at a time: ignore clicks while connecting or connected.
+    if (startingRef.current || connectionRef.current) return;
+    startingRef.current = true;
     try {
+      setConnectionError(null);
       setIsConnecting(true);
 
       // Initialize audio context
       audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)();
+      // Created inside the click handler, but resume() makes sure a strict
+      // autoplay policy cannot leave it suspended (silent).
+      audioContextRef.current.resume?.().catch(() => {});
       
       // Create audio processing nodes
       mergedAnalyserRef.current = audioContextRef.current.createAnalyser();
@@ -56,7 +68,23 @@ export const useMicrophone = ({ onUserTranscript, onAITranscript, onSessionEnd }
       connectionRef.current = await startConnection({
         onUserTranscript: handleUserTranscript,
         onAITranscript: handleAITranscript,
-        onAISpeakingStateChange: handleAISpeakingStateChange
+        onAISpeakingStateChange: handleAISpeakingStateChange,
+        // Runtime problems after connecting (lost network, failed response).
+        onConnectionFailed: (message) => {
+          setConnectionError(message);
+          stopRef.current();
+        },
+        onError: (message) => console.warn('Realtime API reported:', message),
+        // Hang up automatically when idle or at the maximum duration, so a
+        // forgotten tab stops spending money.
+        onSessionTimeout: (reason) => {
+          setConnectionError(
+            reason === 'idle'
+              ? 'Conversation ended after a period of silence.'
+              : 'Conversation ended because it reached the maximum length.'
+          );
+          stopRef.current();
+        },
       });
       
       console.log("AI Connection started", connectionRef.current);
@@ -66,8 +94,9 @@ export const useMicrophone = ({ onUserTranscript, onAITranscript, onSessionEnd }
         connectionRef.current.audioEl.muted = true;
       }
 
-      // Set up microphone stream
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Reuse the microphone stream the connection already opened (asking the
+      // browser twice would create a second capture that is easy to leak).
+      const stream = connectionRef.current.stream;
       microphoneStreamRef.current = stream;
 
       // Create microphone source and connect ONLY to the analyzer
@@ -149,13 +178,16 @@ export const useMicrophone = ({ onUserTranscript, onAITranscript, onSessionEnd }
       setIsMicOn(true);
     } catch (err) {
       console.error("Error starting microphone and AI:", err);
+      setConnectionError(err?.message || 'Could not start the voice session.');
       stopMicrophone();
     } finally {
+      startingRef.current = false;
       setIsConnecting(false);
     }
   };
 
   const stopMicrophone = () => {
+    startingRef.current = false;
     // End the recording session first
     sessionRecorder.endSession().catch(err => {
       console.error("Error ending session recording:", err);
@@ -227,6 +259,13 @@ export const useMicrophone = ({ onUserTranscript, onAITranscript, onSessionEnd }
     setIsAISpeaking(false);
   };
 
+  stopRef.current = stopMicrophone;
+
+  // Release everything if the component unmounts mid-conversation.
+  useEffect(() => () => {
+    if (connectionRef.current) stopRef.current();
+  }, []);
+
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.hidden && isMicOn) {
@@ -244,6 +283,7 @@ export const useMicrophone = ({ onUserTranscript, onAITranscript, onSessionEnd }
     isMicOn, 
     isConnecting, 
     isAISpeaking,
+    connectionError,
     startMicrophone, 
     stopMicrophone, 
     barsRef 
